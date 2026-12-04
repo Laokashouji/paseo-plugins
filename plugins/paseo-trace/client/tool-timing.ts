@@ -1,8 +1,57 @@
-import type { DaemonClient, FetchAgentTimelinePayload } from "@getpaseo/client/internal/daemon-client";
 import type { TraceEvent, TurnTrace } from "./trace-model";
 
-export type TimelineTarget = { agentId: string; client: Pick<DaemonClient, "fetchAgentTimeline"> & Partial<Pick<DaemonClient, "subscribeAgentTimeline">> };
-type Entry = FetchAgentTimelinePayload["entries"][number];
+// 独立插件编译时不依赖未暴露的 @getpaseo/client 内部路径，按实际消费字段定义局部结构化类型。
+export interface TimelineEntry {
+  turnId?: string;
+  seqStart: number;
+  seqEnd: number;
+  timestamp: string;
+  item: {
+    type: string;
+    callId?: string;
+    name?: string;
+    status?: string;
+    [key: string]: unknown;
+  };
+}
+
+export interface TimelineFetchResponse {
+  agentId: string;
+  epoch?: string;
+  reset?: boolean;
+  staleCursor?: boolean;
+  gap?: boolean;
+  error?: unknown;
+  hasOlder?: boolean;
+  startCursor?: { seq: number; [key: string]: unknown };
+  entries: TimelineEntry[];
+}
+
+export interface TimelineSubscription {
+  ready: Promise<unknown>;
+  unsubscribe?: () => void;
+  close?: () => void;
+}
+
+export interface TimelineClient {
+  fetchAgentTimeline: (
+    agentId: string,
+    options: {
+      projection: string;
+      direction: string;
+      cursor: { epoch: string; seq: number };
+      limit: number;
+      timeout: number;
+    },
+  ) => Promise<TimelineFetchResponse>;
+  subscribeAgentTimeline?: (
+    agentId: string,
+    onMessage: (message: { type?: string; [key: string]: unknown }) => void,
+  ) => TimelineSubscription;
+}
+
+export type TimelineTarget = { agentId: string; client: TimelineClient };
+type Entry = TimelineEntry;
 export type ToolTiming = { duration: number; start: number; end: number };
 export type TimingResult = { timings: Map<string, ToolTiming>; state: "complete" | "limited" | "unavailable" };
 
@@ -11,7 +60,7 @@ export function pairToolTimings(events: TraceEvent[], entries: Entry[]): Map<str
   const byCall = new Map<string, Entry[]>();
   const key = (turn: string | undefined, call: string, name: string) => JSON.stringify([turn ?? null, call, name]);
   for (const entry of entries) {
-    if (entry.item.type !== "tool_call") continue;
+    if (entry.item.type !== "tool_call" || typeof entry.item.callId !== "string" || typeof entry.item.name !== "string") continue;
     const k = key(entry.turnId, entry.item.callId, entry.item.name);
     const rows = byCall.get(k) ?? [];
     rows.push(entry); byCall.set(k, rows);

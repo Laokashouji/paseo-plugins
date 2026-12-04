@@ -1,6 +1,10 @@
 import { EventEmitter } from "node:events";
 import path from "node:path";
-import type { PaseoAgent, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginServerContext["paseo"];
+type PaseoWorkspace = Awaited<ReturnType<PaseoApi["listWorkspaces"]>>[number];
+type PaseoAgent = Awaited<ReturnType<PaseoApi["listAgents"]>>[number];
 import {
   AGENT_META_ROLE_KEY,
   HUB_META_ROOT_KEY,
