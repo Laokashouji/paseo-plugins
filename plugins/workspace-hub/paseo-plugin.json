@@ -1,0 +1,8 @@
+{
+  "id": "workspace-hub",
+  "name": "Workspace Hub · 主线协同",
+  "description": "将一个工作空间族（主 Workspace 与子 Worktree）下的多条对话与分支收拢在同一条工作主线下，提供主线总览、目标集成分支 merge-tree 汇合预检、顶栏快速抽屉与轻量对话互通工具。",
+  "requirements": {
+    "paseo": ">=0.16.0"
+  }
+}

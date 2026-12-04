@@ -1,0 +1,8 @@
+{
+  "id": "paseo-trace",
+  "name": "本轮时间线",
+  "description": "在桌面回复底部查看本轮已加载事件、真实记录时间和工具详情。",
+  "requirements": {
+    "paseo": ">=0.16.0"
+  }
+}

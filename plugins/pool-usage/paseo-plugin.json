@@ -1,0 +1,8 @@
+{
+  "id": "pool-usage",
+  "name": "号池聚合配额",
+  "description": "聚合 Magpie、CLIProxyAPI 与 Sub2API 多账号订阅配额与余额，接入 Paseo 原生配额面板并提供分段式号池总览与 Codex 重置券管理。",
+  "requirements": {
+    "paseo": ">=0.16.0"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "paseo-workspace-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Coordinate multiple conversations and branches under one Paseo workspace hub with deterministic merge-tree integration previews and lightweight agent tools.",
+  "bin": {
+    "workspace-hub": "./bin/workspace-hub.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "^0.18.2",
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}
