@@ -22,6 +22,18 @@ interface MagpieRawWindow {
   family?: string | null;
 }
 
+interface MagpieRawResetItem {
+  id?: string;
+  until?: string | null;
+  expiresAt?: string | null;
+}
+
+interface MagpieRawResetsObject {
+  count?: number;
+  until?: string | null;
+  each?: MagpieRawResetItem[];
+}
+
 interface MagpieRawEntry {
   provider?: string;
   name?: string;
@@ -36,12 +48,53 @@ interface MagpieRawEntry {
   readAt?: string;
   lastServedAt?: string | null;
   error?: string;
-  resets?: number;
-  resetCredits?: number;
+  resets?: number | MagpieRawResetsObject | null;
+  resetCredits?: number | MagpieRawResetsObject | null;
 }
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function normalizeIsoOrNull(value: string | null | undefined): string | null {
+  if (!value || typeof value !== "string") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function parseMagpieResetCredits(
+  raw: number | MagpieRawResetsObject | null | undefined,
+): PoolAccountReading["resetCredits"] {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return {
+      availableCount: Math.max(0, Math.trunc(raw)),
+      nextCreditId: null,
+      nextExpiresAt: null,
+    };
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const items = Array.isArray(raw.each) ? raw.each : [];
+  const count =
+    typeof raw.count === "number" && Number.isFinite(raw.count)
+      ? Math.max(0, Math.trunc(raw.count))
+      : items.length;
+  if (count <= 0) return null;
+
+  const sorted = [...items].sort((a, b) => {
+    const am = Date.parse(a.until ?? a.expiresAt ?? "");
+    const bm = Date.parse(b.until ?? b.expiresAt ?? "");
+    const av = Number.isFinite(am) ? am : Number.POSITIVE_INFINITY;
+    const bv = Number.isFinite(bm) ? bm : Number.POSITIVE_INFINITY;
+    return av - bv;
+  });
+  const first = sorted[0];
+  const nextExpiresAt =
+    normalizeIsoOrNull(first?.until ?? first?.expiresAt) ?? normalizeIsoOrNull(raw.until);
+  return {
+    availableCount: count,
+    nextCreditId: typeof first?.id === "string" && first.id.trim() ? first.id.trim() : null,
+    nextExpiresAt,
+  };
 }
 
 function classifyMagpieWindow(win: MagpieRawWindow): PoolWindowReading | null {
@@ -161,12 +214,8 @@ function mapMagpieEntry(
     });
   }
 
-  const creditCount =
-    typeof entry.resetCredits === "number"
-      ? entry.resetCredits
-      : typeof entry.resets === "number"
-        ? entry.resets
-        : 0;
+  const resetCredits =
+    parseMagpieResetCredits(entry.resetCredits) ?? parseMagpieResetCredits(entry.resets);
 
   return {
     key,
@@ -185,10 +234,7 @@ function mapMagpieEntry(
     error: entry.error?.trim() || null,
     windows,
     balances,
-    resetCredits:
-      creditCount > 0
-        ? { availableCount: Math.max(0, Math.trunc(creditCount)), nextCreditId: null, nextExpiresAt: null }
-        : null,
+    resetCredits,
     canRedeemResetCredit: false,
   };
 }

@@ -367,3 +367,112 @@ export function formatRelativeCountdown(iso: string | null | undefined, nowMs = 
   const remHours = hours % 24;
   return remHours > 0 ? `${days} 天 ${remHours} 小时后` : `${days} 天后`;
 }
+
+export type AccountErrorKind =
+  | "cli_usage_refused_while_serving"
+  | "not_eligible"
+  | "unsupported_quota"
+  | "auth"
+  | "rate_limit"
+  | "network"
+  | "unknown";
+
+export interface ClassifiedAccountError {
+  kind: AccountErrorKind;
+  label: string;
+  summary: string;
+  tone: PoolTone;
+}
+
+/**
+ * Classifies raw provider/gateway quota errors into human-readable categories.
+ * Distinguishes cases where CLI /usage refuses eligibility while routing (lastServedAt) is still active.
+ */
+export function classifyAccountError(
+  error: string | null | undefined,
+  context: { providerId?: string; lastServedAt?: string | null } = {},
+): ClassifiedAccountError | null {
+  const raw = (error ?? "").trim();
+  if (!raw) return null;
+
+  const isEligibility =
+    /not eligible|eligibility check failed|unsupported (?:country|region)|valid license of this product|\(#3501\)|disabled in this account/i.test(
+      raw,
+    );
+  if (isEligibility) {
+    // agy 的 /usage（print mode）在 loadCodeAssist 含不可用 tier 时会报无资格，但 agy acp 通道可能仍在正常服务
+    if (
+      context.lastServedAt &&
+      (/agy\b|antigravity/i.test(raw) || context.providerId === "antigravity")
+    ) {
+      return {
+        kind: "cli_usage_refused_while_serving",
+        label: "路由正常（额度查询受限）",
+        summary:
+          "agy 的 /usage 探测触发资格检查被拒，但该账号仍有近期路由响应（对话通道可用，插件未启用兜底探针以降低风控）",
+        tone: "warning",
+      };
+    }
+    return {
+      kind: "not_eligible",
+      label: "账号无资格或地区受限",
+      summary: "上游报告该账号暂无该服务资格、许可证无效或所在地区受限",
+      tone: "warning",
+    };
+  }
+
+  if (
+    /not supported|unsupported|quota.*disabled|does not (?:report|support)|api[ _-]?key|skip.*quota|未返回.*配额|不支持.*配额/i.test(
+      raw,
+    )
+  ) {
+    return {
+      kind: "unsupported_quota",
+      label: "不支持或已跳过额度读取",
+      summary: "当前来源或登录方式不支持查询订阅配额，或已主动跳过额度探测",
+      tone: "default",
+    };
+  }
+
+  if (
+    /\b401\b|\b403\b|unauthenticated|authentication|sign[ -]?in|log[ -]?in|invalid_grant|expired|verification required|verify your account|管理密钥|鉴权|due to be renewed/i.test(
+      raw,
+    )
+  ) {
+    return {
+      kind: "auth",
+      label: "需要重新认证或验证",
+      summary: "登录态已过期、凭证校验失败或上游要求账号人工验证",
+      tone: "danger",
+    };
+  }
+
+  if (/\b429\b|rate[ _-]?limit|too many requests|cooldown|限流|冷却/i.test(raw)) {
+    return {
+      kind: "rate_limit",
+      label: "触发限流或冷却",
+      summary: "请求频率受限，等待冷却后自动恢复",
+      tone: "warning",
+    };
+  }
+
+  if (
+    /timeout|timed out|econn|enotfound|network|proxy|\beof\b|fetch failed|超时|网络|无法连接/i.test(
+      raw,
+    )
+  ) {
+    return {
+      kind: "network",
+      label: "网络或连接异常",
+      summary: "无法访问网关或上游接口，请检查本地服务与代理配置",
+      tone: "warning",
+    };
+  }
+
+  return {
+    kind: "unknown",
+    label: "额度探测失败",
+    summary: raw.length > 140 ? `${raw.slice(0, 140)}…` : raw,
+    tone: "danger",
+  };
+}

@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { aggregatePools, deduplicateAccounts, maskIdentity } from "../shared/aggregate";
+import { aggregatePools, classifyAccountError, deduplicateAccounts, maskIdentity } from "../shared/aggregate";
 import type { PoolAccountReading } from "../shared/contracts";
 import {
   consumeCliproxyResetCredit,
@@ -12,7 +12,7 @@ import {
 } from "../server/adapters/cliproxyapi";
 import { readMagpieQuotas } from "../server/adapters/magpie";
 import { readSub2ApiQuotas } from "../server/adapters/sub2api";
-import { PoolUsageService } from "../server/service";
+import { PoolUsageService, poolToUsageReport } from "../server/service";
 import { PoolConfigStore } from "../server/store";
 
 const NOW_MS = Date.parse("2026-11-22T00:00:00Z");
@@ -398,7 +398,7 @@ test("PoolUsageService 生成符合 Paseo 原生 UsageSource 契约的账号键�
 
     await service.upsertHub({
       name: "私有 Hub",
-      url: "http://127.0.0.1:8317",
+      url: "http://10.0.0.1:8317",
       enabled: false,
       managementKey: "super-secret-management-key-9876",
     });
@@ -422,4 +422,630 @@ test("PoolUsageService 生成符合 Paseo 原生 UsageSource 契约的账号键�
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("PoolUsageService 刷新策略默认 on_open，并正确支持 manual / on_open / interval", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pool-refresh-"));
+  try {
+    let nowMs = Date.parse("2026-12-04T08:00:00Z");
+    let fetchCount = 0;
+    const store = new PoolConfigStore(dir);
+    const service = new PoolUsageService(store, {
+      now: () => nowMs,
+      magpieConfigDir: dir,
+      fetchImpl: async () => {
+        fetchCount++;
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                provider: "codex",
+                user: "user@example.com",
+                windows: [{ name: "7 days", used: 10 * fetchCount, remaining: 100 - 10 * fetchCount }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    // 默认策略为 on_open（打开面板时刷新），默认间隔 300s，默认隐藏侧边栏独立入口
+    const initialCfg = await service.readPublicConfig();
+    assert.equal(initialCfg.preferences.refreshMode, "on_open");
+    assert.equal(initialCfg.preferences.refreshIntervalSeconds, 300);
+    assert.equal(initialCfg.preferences.showSidebarEntry, false);
+
+    // 1. 切换为 manual（仅手动）且尚无缓存：cachedOnly 和原生 UsageSource 都不应触发上游请求
+    await service.savePreferences({
+      ...initialCfg.preferences,
+      refreshMode: "manual",
+    });
+    const emptySnap = await service.snapshot({ cachedOnly: true });
+    assert.equal(emptySnap.fetched, false);
+    assert.equal(fetchCount, 0);
+    const manualAccounts = await service.discoverSummaryUsageAccounts();
+    assert.equal(manualAccounts.length, 0);
+    assert.equal(fetchCount, 0);
+
+    // 手动 force 刷新后写入缓存，后续 cachedOnly 和原生 UsageSource 直接读缓存不重打上游
+    const forced = await service.snapshot({ force: true });
+    assert.equal(forced.fetched, true);
+    assert.equal(fetchCount, 1);
+    nowMs += 600_000;
+    const cachedAfterLongTime = await service.snapshot({ cachedOnly: true });
+    assert.equal(cachedAfterLongTime.fetched, true);
+    assert.equal(cachedAfterLongTime.totalAccounts, 1);
+    assert.equal(fetchCount, 1);
+    const accountsAfterManual = await service.discoverSummaryUsageAccounts();
+    assert.equal(accountsAfterManual.length, 1);
+    assert.equal(fetchCount, 1);
+
+    // 2. 切换为 on_open：10 秒内防抖复用缓存，超过 10 秒再次打开面板会拉取最新数据；但原生 UsageSource 复用缓存
+    await service.savePreferences({
+      ...initialCfg.preferences,
+      refreshMode: "on_open",
+    });
+    await service.snapshot({ force: true }); // fetchCount = 2
+    assert.equal(fetchCount, 2);
+    nowMs += 5_000;
+    await service.snapshot({ force: false });
+    assert.equal(fetchCount, 2);
+    nowMs += 10_000; // 距上次 15s > 10s
+    // 原生配额源继续复用缓存不打上游
+    await service.discoverSummaryUsageAccounts();
+    assert.equal(fetchCount, 2);
+    // 打开面板拉取会刷新
+    await service.snapshot({ force: false });
+    assert.equal(fetchCount, 3);
+    // 超过 10s 防抖后，在原生配额弹窗点刷新（触发 fetch）也能刷新最新数据
+    nowMs += 15_000;
+    await service.fetchSummaryUsageReport("codex");
+    assert.equal(fetchCount, 4);
+
+    // 3. 切换为 interval（如 120 秒）：间隔内命中缓存，到达间隔后自动刷新
+    await service.savePreferences({
+      ...initialCfg.preferences,
+      refreshMode: "interval",
+      refreshIntervalSeconds: 120,
+    });
+    nowMs += 60_000;
+    await service.snapshot({ force: false });
+    assert.equal(fetchCount, 4);
+    nowMs += 60_000; // 距上次 120s
+    await service.snapshot({ force: false });
+    assert.equal(fetchCount, 5);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Magpie 适配器兼容 resets 对象格式，且错误分类能区分 agy 路由正常但 /usage 被拒场景", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pool-magpie-resets-"));
+  try {
+    const res = await readMagpieQuotas(
+      { enabled: true, url: "http://127.0.0.1:3425", allowOfflineCache: false, apiKey: "" },
+      {
+        magpieConfigDir: dir,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              data: [
+                {
+                  provider: "codex",
+                  plan: "pro",
+                  user: "demo@example.com",
+                  windows: [{ name: "7 days", used: 33, remaining: 67 }],
+                  resets: {
+                    count: 1,
+                    until: "2026-12-26T06:12:49.597279Z",
+                    each: [
+                      {
+                        id: "RateLimitResetCredit_abc",
+                        until: "2026-12-26T06:12:49.597279Z",
+                      },
+                    ],
+                  },
+                },
+                {
+                  provider: "agy-cli",
+                  user: "agy@example.com",
+                  windows: [],
+                  error:
+                    "agy reports that this account is not eligible for Antigravity. magpie asks agy again in 10 minutes.",
+                  lastServedAt: "2026-12-04T07:36:32.660251655Z",
+                },
+              ],
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+
+    const codex = res.accounts.find((a) => a.providerId === "codex")!;
+    assert.equal(codex.resetCredits?.availableCount, 1);
+    assert.equal(codex.resetCredits?.nextCreditId, "RateLimitResetCredit_abc");
+    assert.equal(codex.resetCredits?.nextExpiresAt, "2026-12-26T06:12:49.597Z");
+
+    const agy = res.accounts.find((a) => a.providerId === "antigravity")!;
+    const classified = classifyAccountError(agy.error, {
+      providerId: agy.providerId,
+      lastServedAt: agy.lastServedAt,
+    });
+    assert.equal(classified?.kind, "cli_usage_refused_while_serving");
+    assert.match(classified?.label ?? "", /路由正常/);
+
+    // 没有 lastServedAt 时归类为普通无资格
+    const withoutServing = classifyAccountError(agy.error, {
+      providerId: "antigravity",
+      lastServedAt: null,
+    });
+    assert.equal(withoutServing?.kind, "not_eligible");
+
+    // 原生配额报告应直接透出具体分类与原文
+    const pools = aggregatePools(res.accounts, NOW_MS);
+    const agyPool = pools.find((p) => p.providerId === "antigravity")!;
+    const report = poolToUsageReport(agyPool);
+    assert.equal(report.status, "unavailable");
+    if (report.status === "unavailable" && report.problem.kind === "no_quota") {
+      assert.match(report.problem.detail, /路由正常（额度查询受限）/);
+      assert.match(report.problem.detail, /not eligible for Antigravity/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("按来源分卡（Magpie / CLIProxyAPI / Sub2API）：同一来源合为一张卡且去掉数据来源行，跨来源同名账号互不吞并", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pool-by-source-"));
+  try {
+    const store = new PoolConfigStore(dir);
+    const service = new PoolUsageService(store, {
+      magpieConfigDir: dir,
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/v1/magpie/quotas")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  provider: "codex",
+                  plan: "pro",
+                  user: "same@example.com",
+                  windows: [{ name: "7 days", used: 36, remaining: 64, resetsAt: "2026-12-10T15:27:38+08:00" }],
+                  resets: { count: 1, until: "2026-12-26T06:12:49Z" },
+                },
+                {
+                  provider: "agy-cli",
+                  user: "agy@example.com",
+                  windows: [],
+                  error: "agy reports that this account is not eligible for Antigravity. magpie asks agy again in 10 minutes.",
+                  lastServedAt: "2026-12-04T07:36:32Z",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/v0/management/auth-files")) {
+          return new Response(
+            JSON.stringify({
+              files: [
+                {
+                  id: "codex-same.json",
+                  auth_index: "idx_1",
+                  provider: "codex",
+                  email: "same@example.com",
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/v0/management/api-call")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { url?: string };
+          if (body.url?.endsWith("/wham/usage")) {
+            return new Response(
+              JSON.stringify({
+                status_code: 200,
+                body: JSON.stringify({
+                  plan_type: "pro",
+                  rate_limit: {
+                    primary_window: { used_percent: 15, reset_at: 1796390000, limit_window_seconds: 18000 },
+                    secondary_window: { used_percent: 36, reset_at: 1796887658, limit_window_seconds: 604800 },
+                  },
+                }),
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(JSON.stringify({ status_code: 200, body: JSON.stringify({ credits: [] }) }), {
+            status: 200,
+          });
+        }
+        if (url.endsWith("/api/v1/subscriptions/summary")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  id: 1,
+                  group_id: 2,
+                  group_name: "claude-team",
+                  status: "active",
+                  daily_used_usd: 10,
+                  daily_limit_usd: 50,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/v1/auth/me")) {
+          return new Response(JSON.stringify({ data: { email: "dev@example.com", balance: 20 } }), { status: 200 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    await service.upsertHub({
+      name: "主号池 CPA",
+      url: "http://127.0.0.1:8317",
+      enabled: true,
+      managementKey: "key-1",
+    });
+    await service.upsertSub2Api({
+      name: "团队 Sub2API",
+      url: "http://127.0.0.1:28080",
+      email: "dev@example.com",
+      enabled: true,
+      token: "jwt-1",
+    });
+
+    // 1. Magpie 卡：Antigravity 与 Codex 同级出现在主窗口区、本机默认网关底部留空、单账号不重复写下次重置，且不被 CPA 同名账号吞掉
+    const magpieAccounts = await service.discoverSourceUsageAccounts("magpie");
+    assert.equal(magpieAccounts.length, 1);
+    assert.equal(magpieAccounts[0].label, undefined);
+    const magpieReport = await service.fetchSourceUsageReport("magpie", "magpie");
+    assert.equal(magpieReport.status, "available");
+    if (magpieReport.status === "available") {
+      assert.equal(magpieReport.planLabel, "2 账号");
+      assert.equal(magpieReport.windows.length, 2);
+      assert.equal(magpieReport.windows[0].label, "Codex · 7 天");
+      assert.equal(magpieReport.windows[0].shortLabel, "Codex 7d");
+      assert.equal(magpieReport.windows[1].label, "Antigravity · 路由正常（额度查询受限）");
+      assert.equal(magpieReport.windows[1].usedPct, null);
+      assert.equal(magpieReport.windows[1].summary, false);
+      assert.equal(Boolean(magpieReport.details?.some((d) => d.label === "数据来源")), false);
+      assert.equal(Boolean(magpieReport.details?.some((d) => d.label === "下次额度恢复")), false);
+      assert.equal(
+        magpieReport.details?.find((d) => d.label === "可用重置券")?.value,
+        "1 张",
+      );
+    }
+
+    // 2. CLIProxyAPI 卡：按 Hub 独立成卡，包含同名 Codex 账号的两个窗口
+    const cpaAccounts = await service.discoverSourceUsageAccounts("cliproxyapi");
+    assert.equal(cpaAccounts.length, 1);
+    assert.equal(cpaAccounts[0].label, "主号池 CPA");
+    const cpaSourceId = (cpaAccounts[0].input as { sourceId: string }).sourceId;
+    const cpaReport = await service.fetchSourceUsageReport("cliproxyapi", cpaSourceId);
+    assert.equal(cpaReport.status, "available");
+    if (cpaReport.status === "available") {
+      assert.equal(cpaReport.windows.length, 2);
+      assert.match(cpaReport.windows[0].label, /^Codex · /);
+    }
+
+    // 3. Sub2API 卡：分组前缀不重复写 "Sub2API · "
+    const s2aAccounts = await service.discoverSourceUsageAccounts("sub2api");
+    assert.equal(s2aAccounts.length, 1);
+    assert.equal(s2aAccounts[0].label, "团队 Sub2API");
+    const s2aSourceId = (s2aAccounts[0].input as { sourceId: string }).sourceId;
+    const s2aReport = await service.fetchSourceUsageReport("sub2api", s2aSourceId);
+    assert.equal(s2aReport.status, "available");
+    if (s2aReport.status === "available") {
+      assert.equal(s2aReport.windows[0].label, "claude-team · 每日限额");
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("未接入的 CLIProxyAPI 与 Sub2API 各自展示独立「未接入」提示卡，接入后自动替换且多账号才展示下次额度恢复", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "pool-unconfigured-cards-"));
+  try {
+    const store = new PoolConfigStore(dir);
+    const future1 = new Date(Date.now() + 2 * 3600_000).toISOString();
+    const future2 = new Date(Date.now() + 4 * 3600_000).toISOString();
+    const service = new PoolUsageService(store, {
+      magpieConfigDir: dir,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("/v1/magpie/quotas")) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  provider: "codex",
+                  user: "a1@example.com",
+                  windows: [{ name: "5 hours", used: 40, remaining: 60, resetsAt: future1 }],
+                },
+                {
+                  provider: "codex",
+                  user: "a2@example.com",
+                  windows: [{ name: "5 hours", used: 20, remaining: 80, resetsAt: future2 }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    // 1. CPA 与 Sub2API 未配置时，各自发现 1 张「未接入」卡片（status=available、windows=[]、无红字报错）
+    const cpaCards = await service.discoverSourceUsageAccounts("cliproxyapi");
+    assert.equal(cpaCards.length, 1);
+    assert.equal(cpaCards[0].key, "cliproxyapi_unconfigured");
+    const cpaReport = await service.fetchSourceUsageReport(
+      "cliproxyapi",
+      (cpaCards[0].input as { sourceId: string }).sourceId,
+    );
+    assert.equal(cpaReport.status, "available");
+    if (cpaReport.status === "available") {
+      assert.equal(cpaReport.planLabel, "未接入");
+      assert.equal(cpaReport.windows.length, 0);
+      assert.match(cpaReport.details?.[0]?.value ?? "", /添加 Hub/);
+    }
+
+    const s2aCards = await service.discoverSourceUsageAccounts("sub2api");
+    assert.equal(s2aCards.length, 1);
+    assert.equal(s2aCards[0].key, "sub2api_unconfigured");
+    const s2aReport = await service.fetchSourceUsageReport(
+      "sub2api",
+      (s2aCards[0].input as { sourceId: string }).sourceId,
+    );
+    assert.equal(s2aReport.status, "available");
+    if (s2aReport.status === "available") {
+      assert.equal(s2aReport.planLabel, "未接入");
+      assert.equal(s2aReport.windows.length, 0);
+      assert.match(s2aReport.details?.[0]?.value ?? "", /添加站点/);
+    }
+
+    // 2. Magpie 卡片里不含「更多来源」，且多账号时展示「下次额度恢复」
+    const magpieReport = await service.fetchSourceUsageReport("magpie", "magpie");
+    assert.equal(magpieReport.status, "available");
+    if (magpieReport.status === "available") {
+      assert.equal(Boolean(magpieReport.details?.some((d) => d.label === "更多来源")), false);
+      assert.match(
+        magpieReport.details?.find((d) => d.label === "下次额度恢复")?.value ?? "",
+        /Codex 5h.*总可用 \+20%/,
+      );
+    }
+
+    // 3. 添加（即使停用）Sub2API 后，不再显示未接入提示卡
+    await service.upsertSub2Api({
+      name: "团队 Sub2API",
+      url: "http://127.0.0.1:28080",
+      email: "dev@example.com",
+      enabled: false,
+      token: "jwt-1",
+    });
+    assert.equal((await service.discoverSourceUsageAccounts("sub2api")).length, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Sub2API 适配器支持无硬上限订阅（屏蔽 10 位数虚拟无限余额并展示今日/累计与平台消耗）及 sk- API Key 走 /v1/usage", async () => {
+  // 1. 团队无上限模式（虚拟余额 >= 1e8 + dashboard/stats）
+  const teamRes = await readSub2ApiQuotas(
+    {
+      id: "s2a-team",
+      name: "团队 Sub2API",
+      url: "http://sub2api.example.com:28080",
+      email: "member@example.com",
+      enabled: true,
+      token: "jwt-token",
+      password: "",
+    },
+    {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/subscriptions/summary")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                active_count: 1,
+                subscriptions: [
+                  {
+                    id: 67,
+                    group_id: 7,
+                    group_name: "claude-max-20x",
+                    status: "active",
+                    expires_at: "2027-10-22T17:34:06+08:00",
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/v1/auth/me")) {
+          return new Response(
+            JSON.stringify({ data: { email: "member@example.com", balance: 9999966763.51 } }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith("/api/v1/usage/dashboard/stats")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                today_requests: 1526,
+                today_actual_cost: 60.99,
+                total_requests: 158733,
+                total_actual_cost: 22077.4,
+                by_platform: [
+                  { platform: "openai", today_requests: 1526, today_actual_cost: 60.99, total_actual_cost: 19043.18 },
+                  { platform: "anthropic", today_requests: 0, today_actual_cost: 0, total_actual_cost: 3034.22 },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+  assert.equal(teamRes.status.status, "ok");
+  assert.equal(teamRes.accounts.length, 1);
+  const acc = teamRes.accounts[0];
+  assert.equal(acc.planLabel, "不限额");
+  // 不应展示 10 位数虚拟无限余额
+  assert.equal(acc.balances.some((b) => (b.remaining ?? 0) > 100_000_000), false);
+  assert.equal(acc.balances.find((b) => b.id === "today_cost")?.used, 60.99);
+  assert.equal(acc.balances.find((b) => b.id === "total_cost")?.used, 22077.4);
+  assert.match(acc.notes?.find((n) => n.label === "OpenAI")?.value ?? "", /今日 \$60\.99/);
+  assert.match(acc.notes?.find((n) => n.label === "订阅分组")?.value ?? "", /claude-max-20x/);
+
+  // 2. sk-... API Key 模式直接请求 /v1/usage
+  const keyRes = await readSub2ApiQuotas(
+    {
+      id: "s2a-key",
+      name: "API Key 站点",
+      url: "http://sub2api.example.com:28080",
+      email: "",
+      enabled: true,
+      token: "sk-test-1234567890",
+      password: "",
+    },
+    {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/v1/usage")) {
+          return new Response(
+            JSON.stringify({
+              isValid: true,
+              planName: "claude-max-20x",
+              mode: "unrestricted",
+              remaining: -1,
+              subscription: {
+                daily_limit_usd: null,
+                monthly_limit_usd: null,
+                expires_at: "2027-10-22T17:34:06+08:00",
+              },
+              usage: {
+                today: { actual_cost: 12.34, requests: 20 },
+                total: { actual_cost: 616.58, requests: 688 },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+  assert.equal(keyRes.status.status, "ok");
+  assert.equal(keyRes.accounts.length, 1);
+  assert.equal(keyRes.accounts[0].balances.find((b) => b.id === "today_cost")?.used, 12.34);
+});
+
+test("Sub2API 管理员角色自动读取 /api/v1/admin/accounts 缓存号池配额与重置券（跳过 window_minutes=0 与无配额 apikey 账号）", async () => {
+  const res = await readSub2ApiQuotas(
+    {
+      id: "s2a-admin",
+      name: "团队 Sub2API",
+      url: "http://sub2api.example.com:28080",
+      email: "admin@sub2api.local",
+      enabled: true,
+      token: "admin-jwt",
+      password: "",
+    },
+    {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/v1/auth/me")) {
+          return new Response(
+            JSON.stringify({ data: { id: 1, email: "admin@sub2api.local", role: "admin" } }),
+            { status: 200 },
+          );
+        }
+        if (url.includes("/api/v1/admin/accounts")) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                pages: 1,
+                items: [
+                  {
+                    id: 5,
+                    name: "账号甲",
+                    platform: "openai",
+                    type: "oauth",
+                    status: "active",
+                    schedulable: true,
+                    extra: {
+                      email: "user1@example.com",
+                      codex_5h_window_minutes: 0,
+                      codex_5h_used_percent: 0,
+                      codex_7d_window_minutes: 10080,
+                      codex_7d_used_percent: 40,
+                      codex_7d_reset_at: "2026-12-12T17:05:58+08:00",
+                      codex_reset_credit_snapshot: {
+                        available_count: 2,
+                        credits: [{ expires_at: "2026-12-26T06:12:49Z" }],
+                      },
+                    },
+                  },
+                  {
+                    id: 51,
+                    name: "账号乙",
+                    platform: "openai",
+                    type: "oauth",
+                    status: "active",
+                    schedulable: true,
+                    extra: {
+                      email: "user2@example.com",
+                      codex_5h_window_minutes: 300,
+                      codex_5h_used_percent: 15,
+                      codex_5h_reset_at: "2026-12-07T22:00:00+08:00",
+                      codex_7d_window_minutes: 10080,
+                      codex_7d_used_percent: 60,
+                      codex_7d_reset_at: "2026-12-10T15:38:37+08:00",
+                      codex_reset_credit_snapshot: { available_count: 1 },
+                    },
+                  },
+                  {
+                    id: 10,
+                    name: "super-relay-upstream",
+                    platform: "anthropic",
+                    type: "apikey",
+                    status: "active",
+                    schedulable: true,
+                    extra: {},
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    },
+  );
+
+  assert.equal(res.status.status, "ok");
+  assert.equal(res.accounts.length, 2);
+  const acc1 = res.accounts.find((a) => a.displayName === "账号甲")!;
+  assert.equal(acc1.windows.length, 1); // window_minutes=0 的假 5h 窗口被过滤
+  assert.equal(acc1.windows[0].id, "weekly");
+  assert.equal(acc1.windows[0].usedPct, 40);
+  assert.equal(acc1.resetCredits?.availableCount, 2);
+
+  const acc2 = res.accounts.find((a) => a.displayName === "账号乙")!;
+  assert.equal(acc2.windows.length, 2);
+  assert.equal(acc2.windows.find((w) => w.id === "five_hour")?.usedPct, 15);
+  assert.equal(acc2.windows.find((w) => w.id === "weekly")?.usedPct, 60);
 });

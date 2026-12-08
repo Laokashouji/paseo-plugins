@@ -3,15 +3,17 @@ import { Icon, Loading, Modal, ScrollView, useToast } from "@getpaseo/plugin/cli
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { formatRelativeCountdown } from "../shared/aggregate";
+import { classifyAccountError, formatRelativeCountdown } from "../shared/aggregate";
 import {
   consumeResetCredit,
   readSnapshot,
+  readSources,
   type AggregatedWindow,
   type PoolAccountReading,
   type PoolBalanceReading,
   type PoolSourceKind,
   type ProviderPoolSummary,
+  type RefreshMode,
   type SourceStatus,
   type WindowSegment,
 } from "../shared/contracts";
@@ -46,10 +48,23 @@ function formatOutcome(outcome: "reset" | "nothingToReset" | "noCredit" | "alrea
   return "该账号没有可用的重置券。";
 }
 
+function formatIntervalLabel(seconds: number): string {
+  if (seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`;
+  if (seconds % 60 === 0) return `每 ${seconds / 60} 分钟`;
+  return `每 ${seconds} 秒`;
+}
+
+function formatRefreshModeBadge(mode: RefreshMode, intervalSeconds: number): string {
+  if (mode === "manual") return "仅手动刷新";
+  if (mode === "interval") return `${formatIntervalLabel(intervalSeconds)}自动刷新`;
+  return "打开面板时刷新";
+}
+
 export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
   const colors = theme.colors;
   const toast = useToast();
   const fetchSnapshot = useRpc(readSnapshot);
+  const fetchSources = useRpc(readSources);
   const redeemCredit = useRpc(consumeResetCredit);
   const queryClient = useQueryClient();
 
@@ -57,11 +72,25 @@ export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
   const [selectedAccount, setSelectedAccount] = useState<PoolAccountReading | null>(null);
   const [confirmRedeem, setConfirmRedeem] = useState(false);
 
+  const sourcesQuery = useQuery({
+    queryKey: [host.id, "pool-usage", "sources"],
+    queryFn: () => fetchSources({}),
+  });
+
+  const refreshMode: RefreshMode = sourcesQuery.data?.preferences.refreshMode ?? "on_open";
+  const refreshIntervalSeconds = sourcesQuery.data?.preferences.refreshIntervalSeconds ?? 300;
+
   const queryKey = [host.id, "pool-usage", "snapshot"];
   const query = useQuery({
     queryKey,
-    queryFn: () => fetchSnapshot({ force: false }),
-    refetchInterval: 60_000,
+    enabled: Boolean(sourcesQuery.data),
+    queryFn: () =>
+      fetchSnapshot(refreshMode === "manual" ? { cachedOnly: true } : { force: false }),
+    refetchOnMount: "always",
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    staleTime: refreshMode === "interval" ? 0 : Number.POSITIVE_INFINITY,
+    refetchInterval: refreshMode === "interval" ? refreshIntervalSeconds * 1000 : false,
   });
 
   const refreshMutation = useMutation({
@@ -152,16 +181,18 @@ export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
               ) : null}
             </View>
             <Text style={{ color: colors.foregroundMuted, fontSize: 12.5 }}>
-              {query.data
-                ? `最近刷新：${new Date(query.data.checkedAt).toLocaleTimeString()} · 同账号跨来源自动去重，周配额耗尽时 5 小时池贡献自动归零`
-                : "正在汇总 Magpie、CLIProxyAPI 与 Sub2API 号池配额…"}
+              {query.data?.fetched
+                ? `最近刷新：${new Date(query.data.checkedAt).toLocaleTimeString()} · ${formatRefreshModeBadge(refreshMode, refreshIntervalSeconds)} · 同账号跨来源自动去重`
+                : query.data && !query.data.fetched
+                  ? `尚未拉取配额 · ${formatRefreshModeBadge(refreshMode, refreshIntervalSeconds)}`
+                  : "正在汇总 Magpie、CLIProxyAPI 与 Sub2API 号池配额…"}
             </Text>
           </View>
           <ActionButton
             colors={colors}
             variant="primary"
             icon="RefreshCw"
-            label={refreshMutation.isPending ? "刷新中…" : "强制刷新"}
+            label={refreshMutation.isPending ? "刷新中…" : "立即刷新"}
             disabled={refreshMutation.isPending}
             onPress={() => refreshMutation.mutate()}
           />
@@ -210,7 +241,7 @@ export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
         ) : null}
 
         {/* Body */}
-        {query.isPending ? (
+        {sourcesQuery.isPending || query.isPending ? (
           <View style={{ paddingVertical: 40 }}>
             <Loading />
           </View>
@@ -218,6 +249,26 @@ export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
           <CardBox colors={colors} style={{ padding: 16, gap: 10 }}>
             <Text style={{ color: colors.statusDanger }}>{query.error.message}</Text>
             <ActionButton colors={colors} small label="重试" onPress={() => void query.refetch()} />
+          </CardBox>
+        ) : query.data && !query.data.fetched ? (
+          <CardBox colors={colors} style={{ padding: 20, gap: 12 }}>
+            <Text style={{ color: colors.foreground, fontWeight: "600", fontSize: 15 }}>
+              当前为仅手动刷新模式
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, lineHeight: 20 }}>
+              本次启动后尚未拉取号池配额。点击下方或右上角「立即刷新」手动获取最新数据；如需更改策略，可前往「设置 → 插件 → 号池聚合配额 → 号池来源配置」。
+            </Text>
+            <View style={{ flexDirection: "row" }}>
+              <ActionButton
+                colors={colors}
+                variant="primary"
+                small
+                icon="RefreshCw"
+                label={refreshMutation.isPending ? "刷新中…" : "立即刷新"}
+                disabled={refreshMutation.isPending}
+                onPress={() => refreshMutation.mutate()}
+              />
+            </View>
           </CardBox>
         ) : filteredPools.length === 0 ? (
           <CardBox colors={colors} style={{ padding: 20, gap: 10 }}>
@@ -273,7 +324,11 @@ export function PoolDashboard({ theme, host, layout }: PluginScreenProps) {
               </View>
 
               {selectedAccount.error ? (
-                <Text style={{ color: colors.statusDanger }}>{selectedAccount.error}</Text>
+                <AccountErrorBanner
+                  colors={colors}
+                  account={selectedAccount}
+                  showRaw
+                />
               ) : null}
 
               {selectedAccount.windows.map((win) => (
@@ -464,6 +519,23 @@ function PoolCard({
         />
       ))}
 
+      {pool.accounts.some((a) => Boolean(a.error)) ? (
+        <View style={{ gap: 8 }}>
+          {pool.accounts
+            .filter((a) => Boolean(a.error))
+            .map((account) => (
+              <Pressable
+                key={account.key}
+                accessibilityRole="button"
+                accessibilityLabel={`查看异常账号 ${account.displayName} 详情`}
+                onPress={() => onSelectAccount(account.key)}
+              >
+                <AccountErrorBanner colors={colors} account={account} />
+              </Pressable>
+            ))}
+        </View>
+      ) : null}
+
       {pool.balances.length > 0 ? (
         <View
           style={{
@@ -486,6 +558,53 @@ function PoolCard({
         </View>
       ) : null}
     </CardBox>
+  );
+}
+
+function AccountErrorBanner({
+  colors,
+  account,
+  showRaw = false,
+}: {
+  colors: Colors;
+  account: PoolAccountReading;
+  showRaw?: boolean;
+}) {
+  const classified = classifyAccountError(account.error, {
+    providerId: account.providerId,
+    lastServedAt: account.lastServedAt,
+  });
+  if (!classified) return null;
+  const accent = toneColor(colors, classified.tone);
+  return (
+    <View
+      style={{
+        padding: 10,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: tint(accent, 0.35),
+        backgroundColor: tint(accent, 0.08),
+        gap: 5,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+        <Chip colors={colors} tone={classified.tone} label={classified.label} />
+        <Text style={{ color: colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+          {account.displayName}
+        </Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5 }}>
+          {account.sourceName}
+        </Text>
+      </View>
+      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+        {classified.summary}
+      </Text>
+      {showRaw && account.error ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+          原始信息：{account.error}
+        </Text>
+      ) : null}
+    </View>
   );
 }
 
@@ -513,9 +632,9 @@ function WindowSection({
         </Text>
         {win.nextResetAt ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, marginLeft: "auto" }}>
-            最早回血：{formatRelativeCountdown(win.nextResetAt)}
-            {win.nextResetGainPct && win.nextResetGainPct > 0
-              ? `（+${Math.round(win.nextResetGainPct)}%）`
+            下次重置：{formatRelativeCountdown(win.nextResetAt)}
+            {win.totalAccounts > 1 && win.nextResetGainPct && win.nextResetGainPct > 0
+              ? `（总可用 +${Math.round(win.nextResetGainPct)}%）`
               : ""}
           </Text>
         ) : null}

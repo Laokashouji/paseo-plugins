@@ -46,6 +46,9 @@ const storedConfigSchema = z.object({
   preferences: preferencesSchema.default({
     exposePoolSummaryInUsage: true,
     exposeIndividualAccountsInUsage: false,
+    showSidebarEntry: false,
+    refreshMode: "on_open",
+    refreshIntervalSeconds: 300,
   }),
 });
 

@@ -1,9 +1,18 @@
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginClientContext, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useQuery } from "@tanstack/react-query";
 import { PoolDashboard } from "./client/dashboard";
 import { PoolSettings } from "./client/settings";
+import { readSources } from "./shared/contracts";
 
-function PoolSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+function PoolSidebarItem({ host, currentScreen, openScreen }: PluginSidebarItemProps) {
+  const fetchSources = useRpc(readSources);
+  const query = useQuery({
+    queryKey: [host.id, "pool-usage", "sources"],
+    queryFn: () => fetchSources({}),
+  });
+  // 默认仅通过上方原生配额条进入，隐藏侧边栏独立入口以减少打扰
+  if (query.data?.preferences.showSidebarEntry !== true) return null;
   return (
     <SidebarRow
       icon="Gauge"

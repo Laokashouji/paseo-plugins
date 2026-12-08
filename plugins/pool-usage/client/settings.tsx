@@ -4,6 +4,7 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -20,9 +21,44 @@ import {
   testSub2Api,
   upsertHub,
   upsertSub2Api,
+  type RefreshMode,
   type SourcesPublicConfig,
 } from "../shared/contracts";
 import { ActionButton, Chip } from "./kit";
+
+const REFRESH_MODE_OPTIONS: ReadonlyArray<{ label: string; value: RefreshMode }> = [
+  { value: "on_open", label: "打开面板时刷新（默认）" },
+  { value: "manual", label: "仅手动刷新" },
+  { value: "interval", label: "定时自动刷新" },
+];
+
+const INTERVAL_PRESET_SECONDS = [60, 180, 300, 600, 900, 1800, 3600] as const;
+
+const INTERVAL_SELECT_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
+  { value: "60", label: "每 1 分钟" },
+  { value: "180", label: "每 3 分钟" },
+  { value: "300", label: "每 5 分钟" },
+  { value: "600", label: "每 10 分钟" },
+  { value: "900", label: "每 15 分钟" },
+  { value: "1800", label: "每 30 分钟" },
+  { value: "3600", label: "每 60 分钟" },
+  { value: "custom", label: "自定义间隔" },
+];
+
+function refreshModeHint(mode: RefreshMode): string {
+  if (mode === "manual") {
+    return "不自动请求任何上游，仅在点击看板右上角「刷新」按钮时拉取最新配额。";
+  }
+  if (mode === "interval") {
+    return "打开「号池聚合配额」看板期间按设定间隔自动刷新，关掉面板后自动停止。";
+  }
+  return "每次打开「号池聚合配额」看板时自动刷新一次（10 秒内重复切换防抖），停留期间不定时轮询。";
+}
+
+function formatMinutesInput(seconds: number): string {
+  const mins = Math.round((seconds / 60) * 100) / 100;
+  return String(mins);
+}
 
 export function PoolSettings({ theme, host }: PluginSurfaceProps) {
   const colors = theme.colors;
@@ -61,15 +97,32 @@ export function PoolSettings({ theme, host }: PluginSurfaceProps) {
   const [s2aPassword, setS2aPassword] = useState("");
   const [s2aTestMsg, setS2aTestMsg] = useState<string | null>(null);
 
+  // Refresh interval custom input state
+  const [customIntervalOpen, setCustomIntervalOpen] = useState(false);
+  const [customMinutesText, setCustomMinutesText] = useState("");
+
   useEffect(() => {
     if (query.data) {
       setMagpieUrl(query.data.magpie.url);
     }
   }, [query.data?.magpie.url]);
 
-  const applyConfig = (next: SourcesPublicConfig) => {
+  useEffect(() => {
+    if (query.data) {
+      const secs = query.data.preferences.refreshIntervalSeconds;
+      const isPreset = (INTERVAL_PRESET_SECONDS as readonly number[]).includes(secs);
+      if (!isPreset) {
+        setCustomIntervalOpen(true);
+      }
+      setCustomMinutesText(formatMinutesInput(secs));
+    }
+  }, [query.data?.preferences.refreshIntervalSeconds]);
+
+  const applyConfig = (next: SourcesPublicConfig, invalidateSnapshot = true) => {
     queries.setQueryData(key, next);
-    void queries.invalidateQueries({ queryKey: [host.id, "pool-usage", "snapshot"] });
+    if (invalidateSnapshot) {
+      void queries.invalidateQueries({ queryKey: [host.id, "pool-usage", "snapshot"] });
+    }
   };
 
   const magpieMutation = useMutation({
@@ -86,8 +139,8 @@ export function PoolSettings({ theme, host }: PluginSurfaceProps) {
   const prefsMutation = useMutation({
     mutationFn: callSavePrefs,
     onSuccess: (next) => {
-      applyConfig(next);
-      toast.show("显示偏好已保存", { variant: "success" });
+      applyConfig(next, false);
+      toast.show("刷新与显示偏好已保存", { variant: "success" });
     },
     onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
@@ -176,12 +229,94 @@ export function PoolSettings({ theme, host }: PluginSurfaceProps) {
         配置多号池配额来源。所有管理密钥、Token 与密码仅以 0600 权限保存在本机 daemon 目录，不回传明文、不写入对话日志。
       </Text>
 
-      {/* 1. 原生配额面板偏好 */}
+      {/* 1. 刷新策略 */}
+      <SettingsSection title="刷新策略">
+        <SettingsCard>
+          <SettingsSelect
+            label="刷新方式"
+            hint={refreshModeHint(cfg.preferences.refreshMode)}
+            value={cfg.preferences.refreshMode}
+            options={REFRESH_MODE_OPTIONS}
+            disabled={prefsMutation.isPending}
+            onValueChange={(refreshMode) =>
+              prefsMutation.mutate({ ...cfg.preferences, refreshMode })
+            }
+          />
+          {cfg.preferences.refreshMode === "interval" ? (
+            <>
+              <SettingsSelect
+                label="自动刷新间隔"
+                hint="若配置了 CLIProxyAPI Hub，每次刷新都会实时探测上游账号接口，建议设为 5 分钟及以上"
+                value={
+                  customIntervalOpen ||
+                  !(INTERVAL_PRESET_SECONDS as readonly number[]).includes(
+                    cfg.preferences.refreshIntervalSeconds,
+                  )
+                    ? "custom"
+                    : String(cfg.preferences.refreshIntervalSeconds)
+                }
+                options={INTERVAL_SELECT_OPTIONS}
+                disabled={prefsMutation.isPending}
+                onValueChange={(val) => {
+                  if (val === "custom") {
+                    setCustomIntervalOpen(true);
+                    setCustomMinutesText(formatMinutesInput(cfg.preferences.refreshIntervalSeconds));
+                    return;
+                  }
+                  const secs = Number(val);
+                  if (Number.isFinite(secs) && secs >= 30) {
+                    setCustomIntervalOpen(false);
+                    prefsMutation.mutate({ ...cfg.preferences, refreshIntervalSeconds: secs });
+                  }
+                }}
+              />
+              {customIntervalOpen ||
+              !(INTERVAL_PRESET_SECONDS as readonly number[]).includes(
+                cfg.preferences.refreshIntervalSeconds,
+              ) ? (
+                <SettingsInput
+                  label="自定义间隔（分钟）"
+                  hint="支持 0.5～1440 分钟（即 30 秒至 24 小时），输入后点击下方按钮保存"
+                  initialValue={formatMinutesInput(cfg.preferences.refreshIntervalSeconds)}
+                  placeholder="例如：5 或 15"
+                  onChangeText={setCustomMinutesText}
+                />
+              ) : null}
+            </>
+          ) : null}
+        </SettingsCard>
+        {cfg.preferences.refreshMode === "interval" &&
+        (customIntervalOpen ||
+          !(INTERVAL_PRESET_SECONDS as readonly number[]).includes(
+            cfg.preferences.refreshIntervalSeconds,
+          )) ? (
+          <View style={{ flexDirection: "row", gap: 8 }}>
+            <ActionButton
+              colors={colors}
+              variant="primary"
+              small
+              label={prefsMutation.isPending ? "保存中…" : "保存自定义间隔"}
+              disabled={prefsMutation.isPending}
+              onPress={() => {
+                const mins = Number(customMinutesText.trim());
+                if (!Number.isFinite(mins) || mins < 0.5 || mins > 1440) {
+                  toast.error("请输入 0.5 到 1440 之间的分钟数。");
+                  return;
+                }
+                const secs = Math.round(mins * 60);
+                prefsMutation.mutate({ ...cfg.preferences, refreshIntervalSeconds: secs });
+              }}
+            />
+          </View>
+        ) : null}
+      </SettingsSection>
+
+      {/* 2. 原生配额面板偏好 */}
       <SettingsSection title="Paseo 原生配额面板">
         <SettingsCard>
           <SettingsSwitch
-            label="展示号池聚合汇总卡"
-            hint="按供应商将多账号聚合成单张卡片，接入 Paseo 原生配额面板与侧边栏钉选"
+            label="按来源展示配额卡片"
+            hint="以 Magpie / CLIProxyAPI / Sub2API 为标题分别展示卡片，卡内分列各厂商窗口并支持侧边栏钉选"
             value={cfg.preferences.exposePoolSummaryInUsage}
             disabled={prefsMutation.isPending}
             onValueChange={(exposePoolSummaryInUsage) =>
@@ -195,6 +330,15 @@ export function PoolSettings({ theme, host }: PluginSurfaceProps) {
             disabled={prefsMutation.isPending}
             onValueChange={(exposeIndividualAccountsInUsage) =>
               prefsMutation.mutate({ ...cfg.preferences, exposeIndividualAccountsInUsage })
+            }
+          />
+          <SettingsSwitch
+            label="在侧边栏底部显示独立看板入口"
+            hint="默认关闭，仅保留上方原生配额条；仍可通过命令面板搜索「号池」随时打开完整分段看板或兑换重置券"
+            value={cfg.preferences.showSidebarEntry}
+            disabled={prefsMutation.isPending}
+            onValueChange={(showSidebarEntry) =>
+              prefsMutation.mutate({ ...cfg.preferences, showSidebarEntry })
             }
           />
         </SettingsCard>
@@ -440,8 +584,8 @@ export function PoolSettings({ theme, host }: PluginSurfaceProps) {
             onChangeText={setS2aUrl}
           />
           <SettingsInput
-            label="Bearer Token（优先）"
-            hint="填写用户 JWT Token；若留空则使用下方邮箱+密码自动登录"
+            label="Bearer Token / API Key（优先）"
+            hint="支持用户 JWT Token 或 sk-... API Key；若留空则使用下方邮箱+密码自动登录"
             placeholder="可选"
             initialValue={s2aToken}
             secureTextEntry

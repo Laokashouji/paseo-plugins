@@ -40,6 +40,14 @@ export const resetCreditSchema = z.object({
 });
 export type ResetCreditInfo = z.infer<typeof resetCreditSchema>;
 
+export const poolNoteSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  value: z.string(),
+  tone: poolToneSchema.default("default"),
+});
+export type PoolNote = z.infer<typeof poolNoteSchema>;
+
 export const poolAccountReadingSchema = z.object({
   /** Stable opaque key safe for Paseo UsageAccount.key ([A-Za-z0-9._-]{1,128}). */
   key: z.string(),
@@ -61,6 +69,7 @@ export const poolAccountReadingSchema = z.object({
   error: z.string().nullable().default(null),
   windows: z.array(poolWindowReadingSchema),
   balances: z.array(poolBalanceReadingSchema).default([]),
+  notes: z.array(poolNoteSchema).optional(),
   resetCredits: resetCreditSchema.nullable().default(null),
   canRedeemResetCredit: z.boolean().default(false),
 });
@@ -136,6 +145,7 @@ export const poolSnapshotSchema = z.object({
   pools: z.array(providerPoolSummarySchema),
   sources: z.array(sourceStatusSchema),
   totalAccounts: z.number().int().nonnegative(),
+  fetched: z.boolean().default(true),
 });
 export type PoolSnapshot = z.infer<typeof poolSnapshotSchema>;
 
@@ -172,9 +182,15 @@ export const sub2ApiPublicConfigSchema = z.object({
 });
 export type Sub2ApiPublicConfig = z.infer<typeof sub2ApiPublicConfigSchema>;
 
+export const refreshModeSchema = z.enum(["manual", "on_open", "interval"]);
+export type RefreshMode = z.infer<typeof refreshModeSchema>;
+
 export const preferencesSchema = z.object({
   exposePoolSummaryInUsage: z.boolean().default(true),
   exposeIndividualAccountsInUsage: z.boolean().default(false),
+  showSidebarEntry: z.boolean().default(false),
+  refreshMode: refreshModeSchema.default("on_open"),
+  refreshIntervalSeconds: z.number().int().min(30).max(86_400).default(300),
 });
 export type PoolPreferences = z.infer<typeof preferencesSchema>;
 
@@ -190,7 +206,10 @@ export type SourcesPublicConfig = z.infer<typeof sourcesPublicConfigSchema>;
 
 export const readSnapshot = defineRpc({
   name: "pool.snapshot",
-  input: z.object({ force: z.boolean().optional() }),
+  input: z.object({
+    force: z.boolean().optional(),
+    cachedOnly: z.boolean().optional(),
+  }),
   output: poolSnapshotSchema,
 });
 

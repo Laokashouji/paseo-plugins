@@ -15,26 +15,34 @@ import {
 } from "./shared/contracts";
 import { PoolUsageService } from "./server/service";
 
-const summaryInputSchema = z.object({ providerId: z.string().min(1) });
+const sourceInputSchema = z.object({ sourceId: z.string().min(1) });
 const accountInputSchema = z.object({ accountKey: z.string().min(1) });
 
 export default function contribute(server: PluginServerContext) {
   const service = new PoolUsageService();
 
-  // 1. 接入 Paseo 原生配额面板（聚合号池汇总卡）
-  server.registerUsageSource({
-    id: "pool-summary",
-    label: "号池聚合",
-    input: summaryInputSchema,
-    async discover(scope) {
-      if (scope.kind !== "global") return [];
-      return service.discoverSummaryUsageAccounts();
-    },
-    async fetch(rawInput) {
-      const { providerId } = summaryInputSchema.parse(rawInput);
-      return service.fetchSummaryUsageReport(providerId);
-    },
-  });
+  // 1. 按来源分别接入 Paseo 原生配额面板（卡片标题直接显示来源名称，卡片内分列各模型/供应商）
+  const sources = [
+    { id: "pool-magpie", label: "Magpie", kind: "magpie" },
+    { id: "pool-cliproxyapi", label: "CLIProxyAPI", kind: "cliproxyapi" },
+    { id: "pool-sub2api", label: "Sub2API", kind: "sub2api" },
+  ] as const;
+
+  for (const src of sources) {
+    server.registerUsageSource({
+      id: src.id,
+      label: src.label,
+      input: sourceInputSchema,
+      async discover(scope) {
+        if (scope.kind !== "global") return [];
+        return service.discoverSourceUsageAccounts(src.kind);
+      },
+      async fetch(rawInput) {
+        const { sourceId } = sourceInputSchema.parse(rawInput);
+        return service.fetchSourceUsageReport(src.kind, sourceId);
+      },
+    });
+  }
 
   // 2. 可选在 Paseo 原生配额面板展开单账号明细卡
   server.registerUsageSource({
@@ -52,7 +60,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // 3. 看板与配置 RPC
-  server.handle(readSnapshot, ({ force }) => service.snapshot(Boolean(force)));
+  server.handle(readSnapshot, ({ force, cachedOnly }) =>
+    service.snapshot({ force: Boolean(force), cachedOnly: Boolean(cachedOnly) }),
+  );
   server.handle(readSources, () => service.readPublicConfig());
   server.handle(saveMagpieConfig, (input) => service.saveMagpie(input));
   server.handle(savePreferences, (input) => service.savePreferences(input));
